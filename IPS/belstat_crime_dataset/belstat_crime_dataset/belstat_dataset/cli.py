@@ -186,6 +186,12 @@ def cmd_collect(args: argparse.Namespace) -> int:
         return 0
 
     facts = facts_to_dataframe(dataset)
+    if dataset.errors or facts.empty:
+        log.error("Сбор неполный: %d ошибок, %d наблюдений. Предыдущая выгрузка сохранена.",
+                  len(dataset.errors), len(facts))
+        for error in dataset.errors:
+            log.error("%s", error)
+        return 1
     indicators_df = indicators_to_dataframe(dataset)
     territories_df = territories_to_dataframe(dataset)
     dim_values_df = dimension_values_to_dataframe(dataset)
@@ -232,7 +238,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
         write_sqlite(
             {k: v for k, v in tables.items() if k not in ("crime_by_district_wide",)},
             db_path,
-            replace_indicator_codes=sorted({i.code for i in dataset.indicators}),
+            replace_indicator_codes=facts["indicator_code"].unique(),
+            year_from=config.year_from,
+            year_to=config.year_to,
+            geo_levels=config.geo_levels,
             meta={
                 "config": config.as_dict(),
                 "stats": {k: v for k, v in dataset.stats.items() if k != "per_indicator"},
@@ -244,11 +253,6 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
     report_path = build_report(dataset.stats, facts, out_dir, indicator_code=args.main_indicator)
     print(f"Отчёт:    {report_path}")
-
-    if dataset.errors:
-        err_path = out_dir / "errors.json"
-        err_path.write_text(json.dumps(dataset.errors, ensure_ascii=False, indent=1), "utf-8")
-        print(f"Ошибки:   {err_path} ({len(dataset.errors)})")
 
     print(
         f"\nИтого: наблюдений {len(facts)}, показателей {len(dataset.indicators)}, "

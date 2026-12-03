@@ -21,7 +21,7 @@ LOG_DIR="${LOG_DIR:-logs}"
 mkdir -p "$OUT_DIR" "$LOG_DIR"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
-ARGS=(collect --out "$OUT_DIR" --db "$DB_PATH" --delay 0.8 -v)
+ARGS=(collect --no-cache --out "$OUT_DIR" --db "$DB_PATH" --delay 0.8 -v)
 if [[ -n "$YEARS" ]]; then
   ARGS+=(--years "$YEARS")
 fi

@@ -1,16 +1,34 @@
-# Belstat Crime Dataset Web App
+# Веб-приложение
 
-Web приложение для работы с официальной статистикой правонарушений Белстата. Состоит из FastAPI бэкенда и React/Next.js фронтенда с интерактивными графиками и поиском.
+[Быстрый старт](../README.md)
 
-## Быстрый старт
+## Обновление из портала Белстата
 
-Запустить сразу бэкенд и фронтенд:
+Из каталога сборщика:
 
-```bash
-python run_web.py
+```sh
+cd belstat_crime_dataset/belstat_crime_dataset
+python -m pip install -r requirements.txt
+python -m belstat_dataset collect --indicator 10108000001 --indicator 10108000002 --no-cache --out data --db data/belstat_crime.sqlite
 ```
 
-### Доступные сервисы:
-- **Фронтенд (Веб-интерфейс):** `http://localhost:3000`
-- **FastAPI Бэкенд API:** `http://localhost:8000`
-- **Swagger документация API:** `http://localhost:8000/docs`
+Для выгрузки всего раздела опустите оба параметра `--indicator`. Команда обращается к внешнему порталу. После успешного сбора обновите страницу атласа. Если сервер Белстата недоступен, комплектный атлас продолжает работать.
+
+API сначала использует файл из переменной окружения `BELSTAT_DB`, затем проверяет пути сборщика и прежние пути приложения, затем открывает комплектную базу `resources/archive.sqlite`. Для новой выгрузки используйте отдельный файл. При явном указании несуществующей или повреждённой базы API возвращает ошибку 503. Пустая выборка возвращает пустые данные. Карта группирует наблюдения только по коду территории, индикатору и году среди годовых итогов; пропуски и неоднозначные значения остаются пустыми.
+
+## Проверка
+
+Из корня:
+
+```sh
+python -m pip install -r belstat_crime_dataset/belstat_backend/requirements.txt -r belstat_crime_dataset/belstat_crime_dataset/requirements.txt pytest httpx
+python -m pytest -q belstat_crime_dataset
+cd belstat_crime_dataset/web_app
+npm ci
+npm run lint
+npm run build
+```
+
+FastAPI обслуживает `/api/atlas`, `/api/health`, `/api/facts`, `/api/territories`, `/api/indicators`, `/api/search` и `/api/stats/summary`. Next.js проксирует запросы к API по тому же адресу, что и страница. Для отдельного развёртывания задайте `BELSTAT_API_URL` до сборки Next.js. Параметры `limit` и `offset` позволяют читать большие выборки по частям.
+
+Для дополнительного интерфейса Streamlit установите `streamlit`, `plotly`, `pandas` и зависимости API, затем выполните `python -m streamlit run belstat_crime_dataset/app.py` из корня.
