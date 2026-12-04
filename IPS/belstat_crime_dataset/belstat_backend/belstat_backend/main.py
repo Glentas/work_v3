@@ -1,213 +1,123 @@
-"""
-FastAPI backend for belstat_crime_dataset web application.
-Provides RESTful API endpoints for accessing official Belstat crime statistics data from SQLite database or fallback mock data.
-"""
-
-from fastapi import FastAPI, Depends, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
-from typing import List, Optional, Dict, Any
+"""Read-only API for the Belarus crime atlas and the full collector catalogue."""
+import json
 import os
 import sqlite3
-import pandas as pd
-import logging
+from pathlib import Path
+from typing import Optional
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(
-    title="Belstat Crime Dataset API",
-    description="RESTful API for accessing official Belstat crime statistics data",
-    version="2.0.0"
-)
+ROOT = Path(__file__).resolve().parents[2]
+ARCHIVE = ROOT / "resources/archive.sqlite"
+COUNT, RATE = "10108000001", "10108000002"
+BOOK = "https://web.archive.org/web/20261017214239id_/https://www.belstat.gov.by/upload/iblock/bbb/n8x0ogexl0yf511cgmew6om3bv0wgr6g.pdf"
+app = FastAPI(title="Атлас преступности Беларуси", version="3.0")
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+                   allow_methods=["GET"], allow_headers=["*"])
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# Path to SQLite DB if it exists in the workspace
-POSSIBLE_DB_PATHS = [
-    os.path.join(os.path.dirname(__file__), "..", "..", "data", "belstat_crime.sqlite"),
-    os.path.join(os.path.dirname(__file__), "..", "data", "belstat_crime.sqlite"),
-    "data/belstat_crime.sqlite",
-    "belstat_crime.sqlite"
-]
+def database_path():
+    if custom := os.environ.get("BELSTAT_DB"):
+        return Path(custom).expanduser().resolve()
+    for path in (ROOT / "belstat_crime_dataset/data/belstat_crime.sqlite",
+                 ROOT / "data/belstat_crime.sqlite", ROOT / "belstat_backend/data/belstat_crime.sqlite",
+                 Path("data/belstat_crime.sqlite"), Path("belstat_crime.sqlite")):
+        if path.is_file():
+            return path.resolve()
+    return ARCHIVE
 
-def get_db_connection():
-    for path in POSSIBLE_DB_PATHS:
-        if os.path.exists(path):
-            try:
-                con = sqlite3.connect(path)
-                con.row_factory = sqlite3.Row
-                return con
-            except Exception as e:
-                logger.error(f"Error opening sqlite db at {path}: {e}")
-    return None
 
-class DatabaseService:
-    @staticmethod
-    def query_df(query: str, params: tuple = ()) -> pd.DataFrame:
-        con = get_db_connection()
-        if con is not None:
-            try:
-                return pd.read_sql_query(query, con, params=params)
-            except Exception as e:
-                logger.error(f"SQL execution error: {e}")
-            finally:
-                con.close()
-        return pd.DataFrame()
+def database():
+    path = database_path()
+    db = None
+    try:
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, check_same_thread=False)
+        db.row_factory = sqlite3.Row
+        db.create_function("fold", 1, lambda s: (s or "").casefold().replace("ё", "е"))
+        db.execute("BEGIN")
+        yield db
+    except sqlite3.Error as exc:
+        raise HTTPException(503, "Не удалось прочитать базу статистики.") from exc
+    finally:
+        if db is not None:
+            db.close()
 
-# Fallback mock data if sqlite is not built yet
-FALLBACK_INDICATORS = [
-    {
-        "indicator_code": "10108000001",
-        "name_ru": "Число зарегистрированных преступлений",
-        "name_en": "Number of registered crimes",
-        "rubric_code": "10620",
-        "rubric_name": "Статистика правосудия и правонарушений",
-        "year_min": 1990,
-        "year_max": 2025,
-        "n_years_available": 36,
-        "n_facts": 19990,
-        "portal_page": "https://dataportal.belstat.gov.by/osids/indicator-info/10108000001"
-    },
-    {
-        "indicator_code": "10108000002",
-        "name_ru": "Уровень преступности на 100 000 человек",
-        "name_en": "Crime rate per 100,000 people",
-        "rubric_code": "10620",
-        "rubric_name": "Статистика правосудия и правонарушений",
-        "year_min": 2007,
-        "year_max": 2025,
-        "n_years_available": 19,
-        "n_facts": 2380,
-        "portal_page": "https://dataportal.belstat.gov.by/osids/indicator-info/10108000002"
-    }
-]
+
+def rows(db, sql, params=()):
+    return [dict(row) for row in db.execute(sql, params)]
+
+
+def listing(data):
+    return {"data": data, "count": len(data)}
+
 
 @app.get("/api/health")
-async def health_check():
-    con = get_db_connection()
-    db_status = "connected" if con is not None else "fallback_mode"
-    if con:
-        con.close()
-    return {"status": "healthy", "database": db_status}
+def health(db=Depends(database)):
+    db.execute("SELECT indicator_code, geo_code, value FROM facts LIMIT 1").fetchone()
+    return {"status": "healthy", "database": "archive" if database_path() == ARCHIVE else "connected"}
+
 
 @app.get("/api/stats/summary")
-async def get_summary():
-    df = DatabaseService.query_df("SELECT COUNT(*) as total FROM facts")
-    total_facts = int(df["total"].iloc[0]) if not df.empty and "total" in df.columns else 19990
+def summary(db=Depends(database)):
+    facts, first, last = db.execute("SELECT count(*), min(year), max(year) FROM facts").fetchone()
+    return {"data": {"total_observations": facts, "indicators_count": db.execute("SELECT count(*) FROM indicators").fetchone()[0],
+                     "territories_count": db.execute("SELECT count(*) FROM territories").fetchone()[0],
+                     "years_range": {"min": first, "max": last},
+                     "top_indicators": rows(db, "SELECT indicator_code, name_ru, n_facts FROM indicators ORDER BY n_facts DESC LIMIT 5")}}
 
-    ind_df = DatabaseService.query_df("SELECT COUNT(*) as total FROM indicators")
-    ind_count = int(ind_df["total"].iloc[0]) if not ind_df.empty and "total" in ind_df.columns else 29
-
-    terr_df = DatabaseService.query_df("SELECT COUNT(*) as total FROM territories")
-    terr_count = int(terr_df["total"].iloc[0]) if not terr_df.empty and "total" in terr_df.columns else 136
-
-    years_df = DatabaseService.query_df("SELECT MIN(year) as min_y, MAX(year) as max_y FROM facts")
-    min_year = int(years_df["min_y"].iloc[0]) if not years_df.empty and years_df["min_y"].iloc[0] is not None else 1990
-    max_year = int(years_df["max_y"].iloc[0]) if not years_df.empty and years_df["max_y"].iloc[0] is not None else 2025
-
-    top_ind_df = DatabaseService.query_df("SELECT indicator_code, name_ru, n_facts FROM indicators ORDER BY n_facts DESC LIMIT 5")
-    top_indicators = top_ind_df.to_dict(orient="records") if not top_ind_df.empty else FALLBACK_INDICATORS
-
-    return {
-        "data": {
-            "total_observations": total_facts,
-            "indicators_count": ind_count,
-            "territories_count": terr_count,
-            "years_range": {"min": min_year, "max": max_year},
-            "top_indicators": top_indicators
-        }
-    }
 
 @app.get("/api/indicators")
-async def get_indicators():
-    df = DatabaseService.query_df("SELECT * FROM indicators")
-    if df.empty:
-        return {"data": FALLBACK_INDICATORS, "count": len(FALLBACK_INDICATORS)}
-    return {"data": df.to_dict(orient="records"), "count": len(df)}
+def indicators(db=Depends(database)):
+    return listing(rows(db, "SELECT * FROM indicators ORDER BY indicator_code"))
+
 
 @app.get("/api/territories")
-async def get_territories(level: Optional[int] = Query(None)):
-    query = "SELECT * FROM territories"
-    params = ()
-    if level is not None:
-        query += " WHERE level = ?"
-        params = (level,)
-    df = DatabaseService.query_df(query, params)
-    if df.empty:
-        fallback_terr = [
-            {"geo_code": "020", "name_ru": "Республика Беларусь", "level": 0},
-            {"geo_code": "110", "name_ru": "Брестская область", "level": 1}
-        ]
-        return {"data": fallback_terr, "count": len(fallback_terr)}
-    return {"data": df.to_dict(orient="records"), "count": len(df)}
+def territories(level: Optional[int] = None, db=Depends(database)):
+    return listing(rows(db, "SELECT * FROM territories WHERE (? IS NULL OR level=?) ORDER BY level, name_ru", (level, level)))
+
 
 @app.get("/api/facts")
-async def get_facts(
-    indicator_code: Optional[str] = Query(None),
-    geo_code: Optional[str] = Query(None),
-    year: Optional[int] = Query(None),
-    limit: int = Query(200)
-):
-    query = "SELECT * FROM facts WHERE 1=1"
-    params = []
-    if indicator_code:
-        query += " AND indicator_code = ?"
-        params.append(indicator_code)
-    if geo_code:
-        query += " AND geo_code = ?"
-        params.append(geo_code)
-    if year:
-        query += " AND year = ?"
-        params.append(year)
-    
-    query += f" LIMIT {limit}"
-    df = DatabaseService.query_df(query, tuple(params))
-    
-    if df.empty:
-        # Generate graceful mock fallback facts
-        mock_facts = []
-        ind = indicator_code or "10108000001"
-        for y in range(2015, 2026):
-            mock_facts.append({
-                "fact_id": f"mock_{y}",
-                "indicator_code": ind,
-                "indicator_name_ru": "Число зарегистрированных преступлений",
-                "year": y,
-                "time_period": str(y),
-                "geo_code": geo_code or "020",
-                "geo_name_ru": "Республика Беларусь" if not geo_code else "Выбранная территория",
-                "breakdown_value_ru": "всего по всем видам преступлений",
-                "value": 60000 + (y - 2015) * 1200 + (hash(ind) % 5000),
-                "unit_name_ru": "единиц"
-            })
-        return {"data": mock_facts, "count": len(mock_facts)}
+def facts(indicator_code: Optional[str] = None, geo_code: Optional[str] = None,
+          year: Optional[int] = None, limit: int = Query(200, ge=1, le=5000),
+          offset: int = Query(0, ge=0), db=Depends(database)):
+    return listing(rows(db, """SELECT * FROM facts
+        WHERE (? IS NULL OR indicator_code=?) AND (? IS NULL OR geo_code=?) AND (? IS NULL OR year=?)
+        ORDER BY year, geo_code, indicator_code, breakdown_key, fact_id LIMIT ? OFFSET ?""",
+        (indicator_code, indicator_code, geo_code, geo_code, year, year, limit, offset)))
 
-    return {"data": df.to_dict(orient="records"), "count": len(df)}
 
 @app.get("/api/search")
-async def search(q: str = Query(...)):
-    q_str = f"%{q}%"
-    ind_df = DatabaseService.query_df("SELECT indicator_code as code, name_ru FROM indicators WHERE name_ru LIKE ? OR indicator_code LIKE ? LIMIT 10", (q_str, q_str))
-    terr_df = DatabaseService.query_df("SELECT geo_code, name_ru, level FROM territories WHERE name_ru LIKE ? OR geo_code LIKE ? LIMIT 10", (q_str, q_str))
-    
-    indicators = ind_df.to_dict(orient="records") if not ind_df.empty else []
-    territories = terr_df.to_dict(orient="records") if not terr_df.empty else []
-    
-    return {
-        "data": {
-            "indicators": indicators,
-            "territories": territories
-        },
-        "count": len(indicators) + len(territories)
-    }
+def search(q: str = Query(min_length=1, max_length=150), db=Depends(database)):
+    term = q.strip().casefold().replace("ё", "е")
+    result = {}
+    for table, code, columns in (("indicators", "indicator_code", "indicator_code AS code, name_ru"),
+                                 ("territories", "geo_code", "geo_code, name_ru, level")):
+        result[table] = rows(db, f"SELECT {columns} FROM {table} WHERE instr(fold(name_ru), ?) OR instr({code}, ?) ORDER BY name_ru LIMIT 10",
+                             (term, term)) if term else []
+    return {"data": result, "count": sum(map(len, result.values()))}
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8001, reload=True)
+
+@app.get("/api/atlas")
+def atlas(db=Depends(database)):
+    # Do not sum categories, repeated units, or subannual periods into yearly totals.
+    data = rows(db, """SELECT geo_code AS code, year,
+          CASE WHEN COUNT(CASE WHEN indicator_code=? THEN 1 END)=1
+               THEN MAX(CASE WHEN indicator_code=? THEN value END) END AS count,
+          CASE WHEN COUNT(CASE WHEN indicator_code=? THEN 1 END)=1
+               THEN MAX(CASE WHEN indicator_code=? THEN value END) END AS rate
+        FROM facts WHERE time_period=CAST(year AS TEXT) AND geo_level IN (0,1,2)
+          AND indicator_code IN (?,?) AND COALESCE(breakdown_key,'') IN ('','priznak_460=517667')
+        GROUP BY geo_code, year ORDER BY geo_code, year""", (COUNT, COUNT, RATE, RATE, COUNT, RATE))
+    archive = database_path() == ARCHIVE
+    publications = []
+    if archive:
+        metadata = db.execute("SELECT value FROM meta WHERE key='publications'").fetchone()
+        if metadata:
+            publications = json.loads(metadata["value"])
+    return {"observations": data, "territories": rows(db, """SELECT geo_code AS code, name_ru AS name,
+            level, region_code AS region FROM territories WHERE level IN (0,1,2) ORDER BY name_ru"""),
+            "source": {"title": "Регионы Республики Беларусь" if archive else "Портал открытых данных Белстата",
+                       "url": (publications[-1]["url"] if publications else BOOK) if archive
+                       else "https://dataportal.belstat.gov.by/osids/indicator-info/" + COUNT,
+                       "archive": archive, "publications": publications}}

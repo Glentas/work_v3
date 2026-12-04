@@ -190,6 +190,9 @@ def write_sqlite(
     path: Path | str,
     *,
     replace_indicator_codes: Optional[Iterable[str]] = None,
+    year_from: Optional[int] = None,
+    year_to: Optional[int] = None,
+    geo_levels: Optional[Iterable[int]] = None,
     meta: Optional[Dict[str, Any]] = None,
     errors: Optional[Iterable[Dict[str, Any]]] = None,
 ) -> Path:
@@ -199,8 +202,9 @@ def write_sqlite(
         tables: словарь ``имя_таблицы -> DataFrame``.
         path: путь к файлу БД.
         replace_indicator_codes: если задано, перед вставкой удаляются старые
-            строки ``facts`` по этим показателям — так повторный прогон не
-            дублирует данные и работает как инкрементальное обновление.
+            строки ``facts`` по этим показателям в заданной выборке.
+        year_from, year_to, geo_levels: ограничивают область замены;
+            без ограничений заменяется вся история выбранных показателей.
         meta: произвольные пары key/value для таблицы ``meta``.
         errors: список словарей с ошибками сбора.
     """
@@ -213,10 +217,20 @@ def write_sqlite(
         for ddl in _DDL.values():
             con.execute(ddl)
 
-        codes = list(replace_indicator_codes or [])
+        codes = list(replace_indicator_codes) if replace_indicator_codes is not None else []
         if codes and "facts" in tables:
             marks = ",".join("?" * len(codes))
-            con.execute(f"DELETE FROM facts WHERE indicator_code IN ({marks})", codes)
+            clauses = [f"indicator_code IN ({marks})"]
+            params = list(codes)
+            for column, value in (("year >= ?", year_from), ("year <= ?", year_to)):
+                if value is not None:
+                    clauses.append(column)
+                    params.append(value)
+            if geo_levels is not None:
+                levels = list(geo_levels)
+                clauses.append("geo_level IN (" + ",".join("?" for _ in levels) + ")")
+                params.extend(levels)
+            con.execute("DELETE FROM facts WHERE " + " AND ".join(clauses), params)
 
         for name, df in tables.items():
             if name not in _DDL or df is None or df.empty:
@@ -238,6 +252,12 @@ def write_sqlite(
 
         for idx in _FACT_INDEXES:
             con.execute(idx)
+
+        if "facts" in tables:
+            con.execute("""UPDATE indicators SET n_facts=(SELECT count(*) FROM facts
+                        WHERE facts.indicator_code=indicators.indicator_code)""")
+            con.execute("""UPDATE territories SET n_facts=(SELECT count(*) FROM facts
+                        WHERE facts.geo_code=territories.geo_code)""")
 
         if errors:
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")

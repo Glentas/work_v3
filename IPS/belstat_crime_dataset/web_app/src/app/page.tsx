@@ -1,505 +1,271 @@
 'use client';
+import Link from 'next/link';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Atlas, District, Metric, Observation, bounds, change, changeScale, changeShade, colors,
+  compareNeighbors, format, historicalDeviation, historicalSignal, median, percent, shade, signed, unit,
+} from './atlas';
+import { criteria, profiles, recommend, type Profile } from './recommendations';
 
-import React, { useState, useEffect, useMemo } from 'react';
-import axios from 'axios';
-import { 
-  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
-  BarChart, Bar, AreaChart, Area
-} from 'recharts';
+const countryCode = '699961';
+const capitalCode = '919071';
 
-const API_BASE_URL = 'http://localhost:8001/api';
+function Trend({ rows, metric, year }: { rows: Observation[]; metric: Metric; year: number }) {
+  const values = rows.filter(r => r.year <= year && r[metric] != null).slice(-11);
+  if (!values.length) return <p>Нет наблюдений за этот период.</p>;
+  const max = Math.max(1, ...values.map(r => r[metric]!));
+  return <div className="trend" aria-label="Динамика показателя по годам">{values.map(r =>
+    <div key={r.year} className={r.year === year ? 'bar current' : 'bar'} title={r.year + ' · ' + format(r[metric]) + ' ' + unit[metric]}>
+      <span>{format(r[metric])}</span><i style={{height: 5 + r[metric]! / max * 55}}/><small>{r.year}</small>
+    </div>)}</div>;
+}
+
+function Dashboard({ atlas, shapes }: { atlas: Atlas; shapes: District[] }) {
+  const years = useMemo(() => Array.from(new Set(atlas.observations.filter(r => r.rate != null || r.count != null).map(r => r.year))).sort((a,b) => b-a), [atlas]);
+  const [year, setYear] = useState(years[0] ?? 0);
+  const publication = atlas.source.publications?.find(source => source.years.includes(year));
+  const [metric, setMetric] = useState<Metric>(atlas.observations.some(r => r.year === year && r.rate != null) ? 'rate' : 'count');
+  const [selection, setSelection] = useState(() => ({
+    code: shapes.find(s => s.name === 'Минский район')?.code ?? shapes[0]!.code,
+    locked: false,
+  }));
+  const detailsBody = useRef<HTMLDivElement>(null);
+  const [hover, setHover] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [region, setRegion] = useState('');
+  const [tab, setTab] = useState<'map'|'table'>('map');
+  const [layer, setLayer] = useState<'level'|'change'>('level');
+  const [profile, setProfile] = useState<Profile>('overview');
+  const [recommendationRegion, setRecommendationRegion] = useState('');
+  const byCode = useMemo(() => {
+    const data = new Map<string, Observation[]>();
+    for (const row of atlas.observations) {
+      const group = data.get(row.code) ?? [];
+      group.push(row);
+      data.set(row.code, group);
+    }
+    return data;
+  }, [atlas]);
+  const thisYear = useMemo(() => new Map(atlas.observations.filter(row => row.year === year).map(row => [row.code, row])), [atlas, year]);
+  const annualChanges = useMemo(() => {
+    const result = new Map<string, number>();
+    for (const [code, row] of thisYear) {
+      const previous = byCode.get(code)?.find(observation => observation.year === year - 1);
+      const growth = change(row[metric], previous?.[metric]);
+      if (growth != null) result.set(code, growth);
+    }
+    return result;
+  }, [byCode, metric, thisYear, year]);
+  const comparisons = useMemo(() => new Map(shapes.map(district => [
+    district.code,
+    compareNeighbors(annualChanges.get(district.code) ?? null,
+      district.neighbors.map(code => annualChanges.get(code) ?? null)),
+  ])), [annualChanges, shapes]);
+  const recommendationRegions = useMemo(() => [...new Set(shapes
+    .filter(district => district.code !== capitalCode).map(district => district.region))]
+    .sort((a, b) => a.localeCompare(b, 'ru')), [shapes]);
+  const recommendations = useMemo(() => recommend(shapes
+    .filter(district => district.code !== capitalCode)
+    .map(district => ({
+      district,
+      growth: annualChanges.get(district.code) ?? null,
+      neighbors: comparisons.get(district.code)?.difference ?? null,
+      history: historicalDeviation(byCode.get(district.code) ?? [], metric, year)?.score ?? null,
+    })), profile), [annualChanges, byCode, comparisons, metric, profile, shapes, year]);
+  const visibleRecommendations = recommendations
+    .filter(({district}) => !recommendationRegion || district.region === recommendationRegion)
+    .slice(0, 3);
+  const selected = selection.locked ? selection.code : hover ?? selection.code;
+  useEffect(() => {
+    if (detailsBody.current) detailsBody.current.scrollTop = 0;
+  }, [selected]);
+  const shape = shapes.find(s => s.code === selected);
+  const territory = atlas.territories.find(t => t.code === selected);
+  const history = byCode.get(selected) ?? [];
+  const now = thisYear.get(selected);
+  const previous = history.find(r => r.year === year - 1);
+  const growth = annualChanges.get(selected) ?? null;
+  const countGrowth = change(now?.count, previous?.count);
+  const rateGrowth = change(now?.rate, previous?.rate);
+  const opposite = countGrowth != null && rateGrowth != null && countGrowth * rateGrowth < 0;
+  const comparison = comparisons.get(selected);
+  const changing = layer === 'change';
+  const national = thisYear.get(countryCode);
+  const nationalBefore = byCode.get(countryCode)?.find(r => r.year === year - 1);
+  const nationalChange = change(national?.count, nationalBefore?.count);
+  const districts = shapes.filter(s => s.code !== capitalCode);
+  const covered = districts.filter(s => thisYear.get(s.code)?.[metric] != null).length;
+  const changesCovered = districts.filter(district => annualChanges.has(district.code)).length;
+  const largestGaps = districts.flatMap(district => {
+    const difference = comparisons.get(district.code)?.difference;
+    return difference == null ? [] : [{district, difference}];
+  }).sort((a, b) => Math.abs(b.difference) - Math.abs(a.difference)).slice(0, 3);
+  const comparable = shape && selected !== capitalCode
+    ? districts.filter(s => s.region === shape.region && s.code !== selected)
+      .map(s => thisYear.get(s.code)?.rate).filter((v): v is number => v != null) : [];
+  const signal = historicalSignal(history, metric, year);
+  const reference = median(comparable);
+  const gap = change(now?.rate, reference);
+  const regions = atlas.territories.filter(t => t.level === 1).sort((a,b) => a.name.localeCompare(b.name, 'ru'));
+  const detailTitle = shape?.name ?? territory?.name ?? 'Территория';
+  const displayName = (code: string, fallback: string) => shapes.find(s => s.code === code)?.name ?? fallback;
+  const filterText = (s: string) => s.toLowerCase().replace(/ё/g, 'е');
+  const list = atlas.territories.filter(t =>
+    (!region || t.code === region || t.region === region) &&
+    filterText(displayName(t.code, t.name)).includes(filterText(query.trim()))
+  ).sort((a,b) => displayName(a.code,a.name).localeCompare(displayName(b.code,b.name), 'ru'));
+  const pick = (code: string) => {
+    setSelection({code, locked: true});
+    setHover(null);
+  };
+  const release = () => {
+    setSelection({code: selection.code, locked: false});
+    detailsBody.current?.focus({preventScroll: true});
+  };
+  const mapValue = (code: string) => {
+    const growth = annualChanges.get(code);
+    if (changing) return growth == null ? 'Нет сравнения' : percent(growth);
+    const value = thisYear.get(code)?.[metric];
+    return value == null ? 'Нет данных' : format(value) + ' ' + unit[metric];
+  };
+  return <>
+    <div className="intro"><div><p className="kicker"><i/> РЕСПУБЛИКА БЕЛАРУСЬ</p><h1>Атлас преступности</h1>
+      <p className="subtitle">Зарегистрированные преступления по районам, городам и областям.</p>
+      <a className="recommendations-link" href="#recommendations">Анализ районов ↓</a></div>
+      <label className="year">Отчётный год<select value={year} onChange={e => setYear(Number(e.target.value))}>
+        {years.map(y => <option key={y}>{y}</option>)}</select></label></div>
+    {!years.length && <p role="status">В выбранной базе нет годовых итогов для карты.</p>}
+    <section className="metrics" aria-label="Статистика по Беларуси">
+      <article><span>Зарегистрировано в стране</span><strong>{format(national?.count)}</strong>
+        <small>{nationalChange != null ? <><b className="chip">{percent(nationalChange)}</b> к {year-1} году</> : 'Годовой итог по Беларуси'}</small></article>
+      <article><span>На 100 тыс. жителей</span><strong>{format(national?.rate)}</strong><small>Уровень преступности по стране</small></article>
+      <article><span>Районы с данными</span><strong>{covered}<em> / {districts.length}</em></strong><small>По выбранному показателю за {year || '—'} год</small></article>
+    </section>
+    <div className="work">
+      <section className="panel map-panel">
+        <div className="panelhead"><div><span className="kicker plain">ТЕРРИТОРИИ</span><h2>{tab === 'map' ? 'Карта районов' : 'Таблица территорий'}</h2></div>
+          <div className="switch"><button aria-pressed={tab === 'map'} onClick={() => setTab('map')}>Карта</button><button aria-pressed={tab === 'table'} onClick={() => {setTab('table'); setHover(null);}}>Таблица</button></div></div>
+        <div className="tools"><label>Показатель <select value={metric} onChange={e => setMetric(e.target.value as Metric)}><option value="rate">На 100 тыс. жителей</option><option value="count">Число преступлений</option></select></label>
+          <label>Слой <select value={layer} onChange={e => setLayer(e.target.value as typeof layer)}><option value="level">Значение за год</option><option value="change">Изменение за год</option></select></label></div>
+        {changing && <p className="comparison-status" role="status">{changesCovered
+          ? `Сравнение с ${year - 1} годом доступно для ${changesCovered} из ${districts.length} районов.`
+          : 'За предыдущий календарный год нет сопоставимых районных данных.'}</p>}
+        {tab === 'map' ? <><div className="mapbox"><svg className="map" viewBox="-12 -10 655 555" aria-label="Карта Беларуси. Выберите район мышью или клавиатурой." onPointerLeave={() => setHover(null)}>
+          <defs><pattern id="missing" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#e7ece9"/><path d="M0 6L6 0" stroke="#b3c1b9"/></pattern></defs>
+          {shapes.map(s => <path key={s.code} d={s.path} fill={changing ? changeShade(annualChanges.get(s.code) ?? null) : shade(thisYear.get(s.code)?.[metric], metric)} fillRule="evenodd" className="district"
+            tabIndex={0} role="button" aria-label={s.name + ', ' + mapValue(s.code)}
+            aria-pressed={selection.locked && selection.code === s.code}
+            onPointerEnter={e => { if (!selection.locked && e.pointerType === 'mouse') setHover(s.code); }}
+            onFocus={e => { if (!selection.locked && e.currentTarget.matches(':focus-visible')) setHover(s.code); }}
+            onBlur={() => setHover(null)}
+            onClick={() => pick(s.code)} onKeyDown={e => { if (['Enter',' '].includes(e.key)) { e.preventDefault(); pick(s.code); } }}/>)}
+          {changing && shapes.filter(s => shape?.neighbors.includes(s.code)).map(s =>
+            <path key={s.code} d={s.path} className="neighbor-outline" fill="none" pointerEvents="none"/>)}
+          {shape && <path d={shape.path} className="outline" fill="none" pointerEvents="none"/>}
+        </svg><div className="north" aria-hidden="true">С<br/>↑</div></div>
+        <div className="legend" aria-label="Шкала окраски">{changing
+          ? changeScale.map(group => <span key={group.color}><i style={{background:group.color}}/>{group.label}</span>)
+          : colors.map((c,i) => <span key={c}><i style={{background:c}}/>{i === 0 ? '< '+bounds[metric][0] : i === 5 ? '≥ '+bounds[metric][4] : bounds[metric][i-1]+'–<'+bounds[metric][i]}</span>)}
+          <span><i className="hatch"/>{changing ? 'Нет сравнения' : 'Нет данных'}</span>
+          {changing && <span><i className="neighbor-key"/>Соседние районы</span>}</div>
+        <p className="maphint">{selection.locked
+          ? 'Карточка закреплена. Нажмите на другой район, чтобы сменить выбор.'
+          : 'Наведите на район для просмотра. Нажмите, чтобы закрепить карточку.'}</p></> :
+        <div className="tablebox"><div className="tablefilters"><input aria-label="Поиск территории" placeholder="Найти район или город" value={query} onChange={e=>setQuery(e.target.value)}/>
+          <select aria-label="Область" value={region} onChange={e=>setRegion(e.target.value)}><option value="">Все регионы</option>{regions.map(r => <option key={r.code} value={r.code}>{r.name}</option>)}</select></div>
+          <div className="scrolltable"><table><thead><tr><th>Территория</th><th>{changing ? 'Изменение за год' : metric === 'rate' ? 'На 100 тыс.' : 'Случаев'}</th></tr></thead><tbody>
+            {list.map(t=><tr key={t.code} className={t.code===selection.code?'active':''}><td><button onClick={()=>pick(t.code)}>{displayName(t.code,t.name)}</button></td><td>{changing ? mapValue(t.code) : format(thisYear.get(t.code)?.[metric])}</td></tr>)}</tbody></table>
+            {!list.length && <p>По вашему запросу ничего не найдено.</p>}</div></div>}
+        {changing && largestGaps.length > 0 && <section className="largest-gaps">
+          <h3>Где изменение сильнее всего отличается от соседей</h3>
+          <ul>{largestGaps.map(({district, difference}) => <li key={district.code}>
+            <button onClick={() => pick(district.code)}>{district.name}</button>
+            <span>{signed(difference)} п. п.</span>
+          </li>)}</ul>
+        </section>}
+      </section>
+      <aside className="panel details" aria-labelledby="territory-title">
+        <div className="details-heading">
+          <div className="details-controls">
+            <span className="kicker plain">КАРТОЧКА ТЕРРИТОРИИ</span>
+            {selection.locked && <button className="unpin" onClick={release}>Открепить</button>}
+          </div>
+          <h2 id="territory-title">{detailTitle}</h2>
+        </div>
+        <div ref={detailsBody} className={selection.locked ? 'details-body locked' : 'details-body'} tabIndex={0} role="region" aria-label="Статистика и аналитика">
+        <p className="muted">{shape?.region === detailTitle || territory?.level === 0 ? 'Республика Беларусь' : shape?.region ?? atlas.territories.find(t => t.code === territory?.region && t.code !== selected)?.name ?? 'Республика Беларусь'} · {year || '—'}</p>
+        <div className="detailnum">{format(now?.[metric])}</div><div className="muted">{unit[metric]}</div>
+        <dl><div><dt>{metric === 'rate' ? 'Зарегистрировано всего' : 'На 100 тыс. жителей'}</dt><dd>{format(metric === 'rate' ? now?.count : now?.rate)}</dd></div>
+        <div><dt>Изменение за год</dt><dd>{growth == null ? 'Нет сравнения' : percent(growth)}</dd></div></dl>
+        <h3>Динамика по годам</h3><Trend rows={history} year={year} metric={metric}/>
+        <div className="insight"><h3><span aria-hidden="true">✧</span> Аналитический вывод</h3>
+          {gap != null && reference != null ? <p>Уровень {gap === 0 ? 'совпадает с медианой' : (gap > 0 ? 'выше' : 'ниже')+' медианы на '+format(Math.abs(gap))+' %'} по сравнению с другими районами области. Медиана по {comparable.length} районам составляет {format(reference)} на 100 тыс.</p> :
+          <p>{growth == null ? 'Недостаточно сопоставимых данных для вывода за выбранный год.' : 'По сравнению с '+(year-1)+' годом показатель '+(growth === 0 ? 'сохранился на прежнем уровне.' : (growth > 0 ? 'вырос' : 'снизился')+' на '+format(Math.abs(growth))+' %.')}</p>}
+          {comparison && comparison.total > 0 && <div className="signal">
+            <h3>Сравнение с соседями</h3>
+            {comparison.difference == null || comparison.typical == null
+              ? <p>Для сравнения недостаточно данных. Изменение известно для {comparison.measured} из {comparison.total} соседних районов.</p>
+              : <><p>В этом районе {percent(growth!)} за год, медиана соседей {percent(comparison.typical)}. Разница {signed(comparison.difference)} п. п.</p>
+                <p>Среди соседей рост в {comparison.rose}, снижение в {comparison.fell}. Данные есть по {comparison.measured} из {comparison.total} районов.</p></>}
+          </div>}
+          {opposite && <p className="signal"><strong>Показатели изменились в разные стороны.</strong> Число преступлений {percent(countGrowth)}, уровень на 100 тыс. жителей {percent(rateGrowth)}.</p>}
+          {signal && <p className="signal"><strong>Необычное отклонение.</strong> Значение {format(signal.value)} выходит за обычный разброс предыдущих пяти лет. Медиана за {year-5}–{year-1} годы — {format(signal.center)} {unit[metric]}.</p>}</div>
+        </div>
+      </aside>
+    </div>
+    <section id="recommendations" className="panel recommendations" aria-labelledby="recommendations-title">
+      <h2 id="recommendations-title">Анализ районов</h2>
+      <p className="muted">{year || '—'} · {metric === 'rate' ? 'На 100 тыс. жителей' : 'Число преступлений'}</p>
+      <div className="recommendation-filters">
+        <label>Цель анализа<select value={profile} onChange={event => setProfile(event.target.value as Profile)}>
+          {(Object.keys(profiles) as Profile[]).map(key => <option key={key} value={key}>{profiles[key].label}</option>)}
+        </select></label>
+        <label>Область<select value={recommendationRegion} onChange={event => setRecommendationRegion(event.target.value)}>
+          <option value="">Все области</option>
+          {recommendationRegions.map(name => <option key={name}>{name}</option>)}
+        </select></label>
+      </div>
+      {visibleRecommendations.length ? <ol className="recommendation-list">
+        {visibleRecommendations.map(({ district, score, factors }) => <li key={district.code}>
+          <a href="#territory-title" onClick={() => pick(district.code)}>{district.name}</a>
+          <span className="recommendation-score" title="Балл приоритета анализа">{format(score)} / 100</span>
+          <ul>{factors.map(({ criterion, value, points }) => <li key={criterion}>
+            {criteria[criterion].label} <strong>{criteria[criterion].show(value)}</strong>
+            <span> · {format(points)} балла</span>
+          </li>)}</ul>
+        </li>)}
+      </ol> : <p role="status">Для этой цели и области нет подходящих районов за выбранный год. Проверьте другой год или цель.</p>}
+      <details className="recommendation-method">
+        <summary>Как рассчитан балл</summary>
+        <p>Система переводит каждый показатель в процентиль среди районов Беларуси за тот же год. Снижение даёт ноль баллов по критерию роста. Для сравнения с соседями и историей учитывается величина отклонения в обе стороны.</p>
+        <p>В общем приоритете рост даёт до 40 баллов, отклонение от соседей до 35, отклонение от истории до 25. Для отдельной цели весь вес отводится выбранному критерию. Для каждого критерия нужны исходные данные. Фильтр области применяется после подсчёта баллов.</p>
+      </details>
+    </section>
+    <details id="method" className="method"><summary>Источники и методика</summary>
+      <p>Статистика МВД в публикации Белстата. {atlas.source.archive ? 'Данные по городам и районам приведены без транспортных преступлений.' : 'Используются годовые итоги локальной выгрузки портала.'} <a href={publication?.url ?? atlas.source.url}>{publication?.title ?? atlas.source.title} ↗</a></p>
+      <p>Годовое изменение рассчитано к непосредственно предшествующему календарному году. Сравнение использует опубликованные уровни на 100 тыс. жителей и медиану остальных районов той же области. При пропуске или нулевой базе процент не рассчитывается. Для поиска необычных значений система сравнивает выбранный год с пятью предыдущими последовательными годами. Отметка появляется при абсолютном модифицированном z-показателе выше 3,5 (0,6745 × отклонение от медианы / медианное абсолютное отклонение). При неполном ряде или нулевом разбросе проверка пропускается. Минск и города областного подчинения учитываются отдельно. Данные по городам доступны в таблице.</p>
+      <p>Границы обобщены для масштаба страны. Адаптация контуров проекта «Население Беларуси, 1897–2026» (BY Maps, CC BY 4.0). Источники геометрии — geoBoundaries (CC BY 3.0) и участники OpenStreetMap (ODbL, Дрибинский район). <a href="https://github.com/sergeionlyart/BY_maps/blob/13af7ecdbb32e4d686ce100d31b06d6314d11a24/docs/SOURCES.md">Картографические источники ↗</a></p>
+      <p>Соседство определяется по обобщённым контурам районов, включая соседей в других областях. Используется не менее 2 км сближения контуров с допуском около 300 м. Разница с медианой соседей выражается в процентных пунктах. Медиана выводится при наличии годовых изменений хотя бы для трёх соседей и не менее половины всех соседей. Список на карте упорядочен по абсолютной величине этой разницы.</p>
+    </details>
+  </>;
+}
 
 export default function Home() {
-  const [summary, setSummary] = useState<any>(null);
-  const [indicators, setIndicators] = useState<any[]>([]);
-  const [territories, setTerritories] = useState<any[]>([]);
-  const [selectedIndicator, setSelectedIndicator] = useState('10108000001');
-  const [selectedTerritory, setSelectedTerritory] = useState('020');
-  const [facts, setFacts] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<any>(null);
-  
-  // Advanced features state
-  const [chartType, setChartType] = useState<'line' | 'bar' | 'area'>('line');
-  const [yearRange, setYearRange] = useState<[number, number]>([1990, 2025]);
-  const [tableFilter, setTableFilter] = useState('');
-  const [selectedRegionFilter, setSelectedRegionFilter] = useState('all');
-
+  const [data,setData] = useState<{atlas: Atlas; shapes: District[]} | null>(null);
+  const [error,setError] = useState(false);
+  const [attempt,setAttempt] = useState(0);
   useEffect(() => {
-    fetchInitialData();
-  }, []);
-
-  useEffect(() => {
-    if (selectedIndicator) {
-      fetchFacts();
+    const ctrl = new AbortController();
+    async function read(url: string) {
+      const res = await fetch(url,{signal:ctrl.signal,cache:'no-store'});
+      if (!res.ok) throw new Error(String(res.status));
+      return res.json();
     }
-  }, [selectedIndicator, selectedTerritory]);
-
-  const fetchInitialData = async () => {
-    try {
-      setLoading(true);
-      const [summaryRes, indicatorsRes, territoriesRes] = await Promise.all([
-        axios.get(`${API_BASE_URL}/stats/summary`),
-        axios.get(`${API_BASE_URL}/indicators`),
-        axios.get(`${API_BASE_URL}/territories`)
-      ]);
-
-      setSummary(summaryRes.data.data);
-      setIndicators(indicatorsRes.data.data);
-      setTerritories(territoriesRes.data.data);
-      if (indicatorsRes.data.data.length > 0) {
-        setSelectedIndicator(indicatorsRes.data.data[0].indicator_code || indicatorsRes.data.data[0].code);
-      }
-      setLoading(false);
-    } catch (error) {
-      console.error('Error fetching initial data:', error);
-      setLoading(false);
-    }
-  };
-
-  const fetchFacts = async () => {
-    try {
-      const response = await axios.get(`${API_BASE_URL}/facts`, {
-        params: { 
-          indicator_code: selectedIndicator,
-          geo_code: selectedTerritory === 'all' ? undefined : selectedTerritory,
-          limit: 500 
-        }
-      });
-      const sorted = (response.data.data || []).sort((a: any, b: any) => (a.year || 0) - (b.year || 0));
-      setFacts(sorted);
-    } catch (error) {
-      console.error('Error fetching facts:', error);
-    }
-  };
-
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!searchQuery.trim()) return;
-
-    try {
-      const response = await axios.get(`${API_BASE_URL}/search`, {
-        params: { q: searchQuery }
-      });
-      setSearchResults(response.data.data);
-    } catch (error) {
-      console.error('Error searching:', error);
-    }
-  };
-
-  // Filtered facts based on year range & text filter
-  const filteredFacts = useMemo(() => {
-    return facts.filter(f => {
-      const matchYear = f.year >= yearRange[0] && f.year <= yearRange[1];
-      const matchText = tableFilter === '' || 
-        (f.geo_name_ru && f.geo_name_ru.toLowerCase().includes(tableFilter.toLowerCase())) ||
-        (f.breakdown_value_ru && f.breakdown_value_ru.toLowerCase().includes(tableFilter.toLowerCase()));
-      const matchRegion = selectedRegionFilter === 'all' || f.region_name_ru === selectedRegionFilter;
-      return matchYear && matchText && matchRegion;
-    });
-  }, [facts, yearRange, tableFilter, selectedRegionFilter]);
-
-  // Unique regions for additional filtering
-  const regionsList = useMemo(() => {
-    const regs = new Set(facts.map(f => f.region_name_ru).filter(Boolean));
-    return Array.from(regs);
-  }, [facts]);
-
-  const currentIndicator = indicators.find(i => (i.indicator_code || i.code) === selectedIndicator);
-  const currentTerritory = territories.find(t => t.geo_code === selectedTerritory);
-
-  if (loading) {
-    return (
-      <div className="flex flex-col items-center justify-center min-h-screen bg-slate-950 text-white">
-        <div className="relative w-16 h-16 mb-4">
-          <div className="absolute top-0 left-0 w-full h-full border-4 border-indigo-500/20 rounded-full"></div>
-          <div className="absolute top-0 left-0 w-full h-full border-4 border-indigo-500 rounded-full animate-spin border-t-transparent"></div>
-        </div>
-        <p className="text-slate-400 font-semibold tracking-wide text-sm animate-pulse">Загрузка аналитической панели Белстата...</p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-600 selection:text-white">
-      {/* Navbar */}
-      <header className="bg-slate-900/90 border-b border-slate-800 sticky top-0 z-50 backdrop-blur-xl">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 flex items-center justify-between">
-          <div className="flex items-center space-x-3.5 py-3">
-            <div className="bg-gradient-to-br from-indigo-500 to-indigo-700 text-white font-black px-3.5 py-2 rounded-2xl shadow-xl shadow-indigo-600/30 text-base tracking-wider">
-              БСК
-            </div>
-            <div>
-              <h1 className="text-sm sm:text-base font-extrabold text-white tracking-wide">Белстат: Анализ преступности</h1>
-              <p className="text-xs text-slate-400 font-medium">Официальные открытые данные Республики Беларусь · 1990–2025</p>
-            </div>
-          </div>
-
-          <form onSubmit={handleSearch} className="flex items-center space-x-2">
-            <div className="relative">
-              <input
-                type="text"
-                placeholder="Поиск по базе..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="bg-slate-950/80 border border-slate-700/80 text-white placeholder-slate-500 text-xs sm:text-sm rounded-xl px-4 py-2.5 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 w-44 sm:w-72 transition shadow-inner"
-              />
-            </div>
-            <button
-              type="submit"
-              className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold px-4 py-2.5 rounded-xl transition shadow-lg shadow-indigo-600/30 active:scale-95"
-            >
-              Найти
-            </button>
-          </form>
-        </div>
-      </header>
-
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 flex-1 w-full space-y-8">
-        
-        {/* Search Results Modal / Card */}
-        {searchResults && (
-          <div className="bg-slate-900/90 border border-indigo-500/40 rounded-3xl p-6 shadow-2xl relative backdrop-blur-lg animate-in fade-in duration-300">
-            <div className="flex justify-between items-center mb-4">
-              <h2 className="text-sm font-bold text-indigo-400 uppercase tracking-widest">Результаты поиска: "{searchQuery}"</h2>
-              <button 
-                onClick={() => setSearchResults(null)}
-                className="text-slate-400 hover:text-white text-xs font-semibold bg-slate-800 px-3 py-1.5 rounded-xl transition hover:bg-slate-700"
-              >
-                ✕ Закрыть
-              </button>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <div>
-                <h3 className="text-xs font-bold text-slate-400 mb-3 uppercase tracking-wider">Показатели ({searchResults.indicators.length})</h3>
-                <div className="space-y-2 max-h-56 overflow-y-auto pr-2 custom-scrollbar">
-                  {searchResults.indicators.map((ind: any) => (
-                    <div 
-                      key={ind.code}
-                      onClick={() => { setSelectedIndicator(ind.code); setSearchResults(null); }}
-                      className="bg-slate-950 hover:bg-indigo-950/40 p-3.5 rounded-2xl border border-slate-800 hover:border-indigo-500/50 cursor-pointer transition text-xs shadow-sm group"
-                    >
-                      <p className="font-bold text-white group-hover:text-indigo-300 transition">{ind.name_ru}</p>
-                      <p className="text-slate-500 mt-1 font-mono text-[11px]">Код: {ind.code}</p>
-                    </div>
-                  ))}
-                  {searchResults.indicators.length === 0 && <p className="text-xs text-slate-500 italic">Показатели не найдены</p>}
-                </div>
-              </div>
-              <div>
-                <h3 className="text-xs font-bold text-slate-400 mb-3 uppercase tracking-wider">Территории ({searchResults.territories.length})</h3>
-                <div className="space-y-2 max-h-56 overflow-y-auto pr-2 custom-scrollbar">
-                  {searchResults.territories.map((terr: any) => (
-                    <div 
-                      key={terr.geo_code}
-                      onClick={() => { setSelectedTerritory(terr.geo_code); setSearchResults(null); }}
-                      className="bg-slate-950 hover:bg-indigo-950/40 p-3.5 rounded-2xl border border-slate-800 hover:border-indigo-500/50 cursor-pointer transition text-xs shadow-sm group"
-                    >
-                      <p className="font-bold text-white group-hover:text-indigo-300 transition">{terr.name_ru}</p>
-                      <p className="text-slate-500 mt-1 font-mono text-[11px]">Код: {terr.geo_code} | Уровень: {terr.level}</p>
-                    </div>
-                  ))}
-                  {searchResults.territories.length === 0 && <p className="text-xs text-slate-500 italic">Территории не найдены</p>}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* KPI Summary Cards */}
-        {summary && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            <div className="bg-gradient-to-b from-slate-900 to-slate-900/60 border border-slate-800/80 rounded-3xl p-6 shadow-xl relative overflow-hidden group hover:border-slate-700 transition">
-              <div className="absolute top-0 right-0 w-36 h-36 bg-indigo-600/10 rounded-full blur-3xl group-hover:bg-indigo-600/20 transition"></div>
-              <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Наблюдений в базе</p>
-              <p className="text-3xl font-black text-white mt-3 tracking-tight">
-                {summary.total_observations.toLocaleString()}
-              </p>
-              <p className="text-xs text-emerald-400 mt-2 font-medium flex items-center space-x-1">
-                <span className="w-1.5 h-1.5 bg-emerald-400 rounded-full inline-block"></span>
-                <span>Идемпотентный сбор данных</span>
-              </p>
-            </div>
-
-            <div className="bg-gradient-to-b from-slate-900 to-slate-900/60 border border-slate-800/80 rounded-3xl p-6 shadow-xl relative overflow-hidden group hover:border-slate-700 transition">
-              <div className="absolute top-0 right-0 w-36 h-36 bg-purple-600/10 rounded-full blur-3xl group-hover:bg-purple-600/20 transition"></div>
-              <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Показателей</p>
-              <p className="text-3xl font-black text-white mt-3 tracking-tight">
-                {summary.indicators_count}
-              </p>
-              <p className="text-xs text-slate-400 mt-2 font-medium">Раздел «Правосудие и преступность»</p>
-            </div>
-
-            <div className="bg-gradient-to-b from-slate-900 to-slate-900/60 border border-slate-800/80 rounded-3xl p-6 shadow-xl relative overflow-hidden group hover:border-slate-700 transition">
-              <div className="absolute top-0 right-0 w-36 h-36 bg-blue-600/10 rounded-full blur-3xl group-hover:bg-blue-600/20 transition"></div>
-              <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Территорий</p>
-              <p className="text-3xl font-black text-white mt-3 tracking-tight">
-                {summary.territories_count}
-              </p>
-              <p className="text-xs text-slate-400 mt-2 font-medium">Страна, области, 128 районов</p>
-            </div>
-
-            <div className="bg-gradient-to-b from-slate-900 to-slate-900/60 border border-slate-800/80 rounded-3xl p-6 shadow-xl relative overflow-hidden group hover:border-slate-700 transition">
-              <div className="absolute top-0 right-0 w-36 h-36 bg-emerald-600/10 rounded-full blur-3xl group-hover:bg-emerald-600/20 transition"></div>
-              <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Годы охвата</p>
-              <p className="text-3xl font-black text-white mt-3 tracking-tight">
-                {summary.years_range.min}–{summary.years_range.max}
-              </p>
-              <p className="text-xs text-slate-400 mt-2 font-medium">Официальная статистика Белстат</p>
-            </div>
-          </div>
-        )}
-
-        {/* Interactive Controls & Filters Panel */}
-        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-6">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-            <h2 className="text-sm font-extrabold text-white uppercase tracking-wider flex items-center space-x-2">
-              <span className="w-2 h-2 bg-indigo-500 rounded-full"></span>
-              <span>Параметры анализа и фильтрации</span>
-            </h2>
-            <button
-              onClick={() => { setSelectedIndicator('10108000001'); setSelectedTerritory('020'); setYearRange([1990, 2025]); setTableFilter(''); }}
-              className="text-xs text-indigo-400 hover:text-indigo-300 font-semibold transition"
-            >
-              Сбросить фильтры
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-            {/* Indicator Select */}
-            <div>
-              <label className="block text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">
-                Показатель
-              </label>
-              <select
-                value={selectedIndicator}
-                onChange={(e) => setSelectedIndicator(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 text-white text-xs sm:text-sm rounded-2xl px-4 py-3 focus:outline-none focus:border-indigo-500 transition shadow-inner font-medium"
-              >
-                {indicators.map((ind) => (
-                  <option key={ind.indicator_code || ind.code} value={ind.indicator_code || ind.code}>
-                    {ind.name_ru}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Territory Select */}
-            <div>
-              <label className="block text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">
-                Территория
-              </label>
-              <select
-                value={selectedTerritory}
-                onChange={(e) => setSelectedTerritory(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 text-white text-xs sm:text-sm rounded-2xl px-4 py-3 focus:outline-none focus:border-indigo-500 transition shadow-inner font-medium"
-              >
-                <option value="020">Республика Беларусь (Всего)</option>
-                {territories.filter(t => t.geo_code !== '020').map((terr) => (
-                  <option key={terr.geo_code} value={terr.geo_code}>
-                    {terr.name_ru} ({terr.level_name || `уровень ${terr.level}`})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Year Range Filter */}
-            <div>
-              <label className="block text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">
-                Годы: {yearRange[0]} — {yearRange[1]}
-              </label>
-              <div className="flex items-center space-x-2 pt-2">
-                <input
-                  type="range"
-                  min="1990"
-                  max="2025"
-                  value={yearRange[0]}
-                  onChange={(e) => setYearRange([parseInt(e.target.value), yearRange[1]])}
-                  className="w-full accent-indigo-500 bg-slate-950 cursor-pointer"
-                />
-                <input
-                  type="range"
-                  min="1990"
-                  max="2025"
-                  value={yearRange[1]}
-                  onChange={(e) => setYearRange([yearRange[0], parseInt(e.target.value)])}
-                  className="w-full accent-indigo-500 bg-slate-950 cursor-pointer"
-                />
-              </div>
-            </div>
-
-            {/* Region Filter if applicable */}
-            <div>
-              <label className="block text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">
-                Область-предок
-              </label>
-              <select
-                value={selectedRegionFilter}
-                onChange={(e) => setSelectedRegionFilter(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 text-white text-xs sm:text-sm rounded-2xl px-4 py-3 focus:outline-none focus:border-indigo-500 transition shadow-inner font-medium"
-              >
-                <option value="all">Все области</option>
-                {regionsList.map((reg: any) => (
-                  <option key={reg} value={reg}>{reg}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-        </div>
-
-        {/* Data Visualization & Analytics Section */}
-        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-6">
-          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-slate-800 pb-5 gap-4">
-            <div>
-              <h2 className="text-lg sm:text-xl font-black text-white">{currentIndicator?.name_ru || 'Статистика'}</h2>
-              <p className="text-xs text-slate-400 mt-1 font-medium">
-                Территория: <span className="text-indigo-400 font-bold">{currentTerritory?.name_ru || 'Республика Беларусь'}</span> · Найдено точек: <span className="text-emerald-400 font-bold">{filteredFacts.length}</span>
-              </p>
-            </div>
-            
-            <div className="flex flex-wrap items-center gap-3">
-              {/* Chart Type Selector */}
-              <div className="flex bg-slate-950 p-1.5 rounded-2xl border border-slate-800">
-                <button
-                  onClick={() => setChartType('line')}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${chartType === 'line' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30' : 'text-slate-400 hover:text-white'}`}
-                >
-                  Линия
-                </button>
-                <button
-                  onClick={() => setChartType('bar')}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${chartType === 'bar' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30' : 'text-slate-400 hover:text-white'}`}
-                >
-                  Столбцы
-                </button>
-                <button
-                  onClick={() => setChartType('area')}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${chartType === 'area' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30' : 'text-slate-400 hover:text-white'}`}
-                >
-                  Область
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Chart Display */}
-          <div className="h-96 w-full pt-4">
-            <ResponsiveContainer width="100%" height="100%">
-              {chartType === 'line' ? (
-                <LineChart data={filteredFacts} margin={{ top: 10, right: 30, left: 10, bottom: 10 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-                  <XAxis dataKey="year" stroke="#64748b" tick={{ fontSize: 12, fill: '#94a3b8' }} />
-                  <YAxis stroke="#64748b" tick={{ fontSize: 12, fill: '#94a3b8' }} />
-                  <Tooltip 
-                    contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '1rem', color: '#fff', fontSize: '12px', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)' }}
-                  />
-                  <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '15px' }} />
-                  <Line type="monotone" dataKey="value" name="Значение показателя" stroke="#6366f1" strokeWidth={3.5} dot={{ r: 4, fill: '#6366f1' }} activeDot={{ r: 8, stroke: '#fff', strokeWidth: 2 }} />
-                </LineChart>
-              ) : chartType === 'bar' ? (
-                <BarChart data={filteredFacts} margin={{ top: 10, right: 30, left: 10, bottom: 10 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-                  <XAxis dataKey="year" stroke="#64748b" tick={{ fontSize: 12, fill: '#94a3b8' }} />
-                  <YAxis stroke="#64748b" tick={{ fontSize: 12, fill: '#94a3b8' }} />
-                  <Tooltip 
-                    contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '1rem', color: '#fff', fontSize: '12px', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)' }}
-                  />
-                  <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '15px' }} />
-                  <Bar dataKey="value" name="Значение показателя" fill="#6366f1" radius={[6, 6, 0, 0]} />
-                </BarChart>
-              ) : (
-                <AreaChart data={filteredFacts} margin={{ top: 10, right: 30, left: 10, bottom: 10 }}>
-                  <defs>
-                    <linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#6366f1" stopOpacity={0.8}/>
-                      <stop offset="95%" stopColor="#6366f1" stopOpacity={0.0}/>
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-                  <XAxis dataKey="year" stroke="#64748b" tick={{ fontSize: 12, fill: '#94a3b8' }} />
-                  <YAxis stroke="#64748b" tick={{ fontSize: 12, fill: '#94a3b8' }} />
-                  <Tooltip 
-                    contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '1rem', color: '#fff', fontSize: '12px', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)' }}
-                  />
-                  <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '15px' }} />
-                  <Area type="monotone" dataKey="value" name="Значение показателя" stroke="#6366f1" strokeWidth={3} fillOpacity={1} fill="url(#colorValue)" />
-                </AreaChart>
-              )}
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        {/* Detailed Data Table Section */}
-        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-6">
-          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-slate-800 pb-5">
-            <div>
-              <h3 className="text-base sm:text-lg font-black text-white">Детальная таблица наблюдений</h3>
-              <p className="text-xs text-slate-400 mt-0.5">Все параметры и разбивки выбранного показателя</p>
-            </div>
-            
-            <div className="w-full sm:w-auto">
-              <input
-                type="text"
-                placeholder="Фильтр по таблице..."
-                value={tableFilter}
-                onChange={(e) => setTableFilter(e.target.value)}
-                className="bg-slate-950 border border-slate-800 text-white text-xs sm:text-sm rounded-xl px-4 py-2 focus:outline-none focus:border-indigo-500 w-full sm:w-64 transition shadow-inner"
-              />
-            </div>
-          </div>
-
-          <div className="overflow-x-auto max-h-[420px] rounded-2xl border border-slate-800/80 custom-scrollbar">
-            <table className="min-w-full divide-y divide-slate-800 text-xs sm:text-sm">
-              <thead className="bg-slate-950 sticky top-0 z-10 backdrop-blur-md">
-                <tr>
-                  <th className="px-6 py-3.5 text-left font-bold text-slate-400 uppercase tracking-wider">Год</th>
-                  <th className="px-6 py-3.5 text-left font-bold text-slate-400 uppercase tracking-wider">Территория</th>
-                  <th className="px-6 py-3.5 text-left font-bold text-slate-400 uppercase tracking-wider">Разбивка / Категория</th>
-                  <th className="px-6 py-3.5 text-right font-bold text-slate-400 uppercase tracking-wider">Значение</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60 bg-slate-900/40">
-                {filteredFacts.map((fact, index) => (
-                  <tr key={fact.fact_id || index} className="hover:bg-slate-800/40 transition">
-                    <td className="px-6 py-4 whitespace-nowrap font-bold text-white">
-                      {fact.year}
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap text-slate-300 font-medium">
-                      {fact.geo_name_ru || currentTerritory?.name_ru || 'Республика Беларусь'}
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap text-slate-400">
-                      {fact.breakdown_value_ru || 'Всего'}
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap text-right font-black text-indigo-400">
-                      {fact.value !== null && fact.value !== undefined ? fact.value.toLocaleString() : '—'} <span className="text-slate-500 font-normal text-xs">{fact.unit_name_ru || ''}</span>
-                    </td>
-                  </tr>
-                ))}
-                {filteredFacts.length === 0 && (
-                  <tr>
-                    <td colSpan={4} className="px-6 py-12 text-center text-slate-500 italic">
-                      Нет данных, соответствующих выбранным фильтрам
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-      </main>
-
-      {/* Footer */}
-      <footer className="bg-slate-900 border-t border-slate-800 py-8 mt-16">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center text-xs text-slate-500 space-y-2">
-          <p className="font-medium text-slate-400">Belstat Crime Dataset Analytics Platform</p>
-          <p>Сбор агрегированной официальной статистики преступности с открытого портала Белстат (dataportal.belstat.gov.by)</p>
-        </div>
-      </footer>
-    </div>
-  );
-}',
-  "path": "/home/oddchew/Sundries/work_v3/IPS/belstat_crime_dataset/web_app/src/app/page.tsx",
-  "summary": "Full implementation of the refined analytical dashboard UI with interactivity"
+    Promise.all([read('/api/atlas'),read('/districts.json')]).then(([atlas,shapes])=>{
+      if (!ctrl.signal.aborted) setData({atlas,shapes});
+    }).catch(()=>{if (!ctrl.signal.aborted) setError(true);});
+    return ()=>ctrl.abort();
+  },[attempt]);
+  return <><header className="mast"><div><Link className="brand" href="/"><span className="brandmark" aria-hidden="true">◈</span> Контур</Link><nav><Link href="/" aria-current="page">Атлас</Link><Link href="/catalog">Каталог данных</Link></nav></div></header>
+    <main className="atlas-main">{data ? <Dashboard {...data}/> : <div className="loading" role="status">{error ? <>Не удалось загрузить карту или статистику. <button onClick={()=>{setError(false);setAttempt(a=>a+1);}}>Повторить</button></> : 'Загружается карта Беларуси…'}</div>}</main></>;
 }
