@@ -1,4 +1,4 @@
-"""Run FastAPI and Next.js together on loopback; stop both if either exits."""
+"""Run the atlas and, when installed, its local model server."""
 import os
 import shutil
 import signal
@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 FRONT = ROOT / "web_app"
+LLM = ROOT / ".llm"
 
 
 def stop(process):
@@ -41,7 +42,19 @@ def main():
     if not next_cli.is_file():
         subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=FRONT, check=True)
     processes = []
+    model_process = None
     try:
+        executable = LLM / "runtime" / ("llama-server.exe" if os.name == "nt" else "llama-server")
+        model = LLM / "qwen3-4b-instruct.gguf"
+        if not os.environ.get("BELSTAT_LLM_URL") and executable.is_file() and model.is_file():
+            os.environ["BELSTAT_LLM_URL"] = "http://127.0.0.1:8087/v1"
+            command = [str(executable), "-m", str(model), "--host", "127.0.0.1", "--port", "8087",
+                       "--alias", "qwen3", "-c", "4096", "--parallel", "1",
+                       "--n-gpu-layers", "auto", "--reasoning-budget", "0"]
+            try:
+                model_process = subprocess.Popen(command, cwd=executable.parent, start_new_session=os.name != "nt")
+            except OSError as exc:
+                print(f"Модель помощника не запустилась: {exc}", flush=True)
         for command, cwd in [
             ([sys.executable, "-m", "uvicorn", "belstat_backend.main:app", "--host", "127.0.0.1", "--port", "8001"], ROOT / "belstat_backend"),
             ([node, str(next_cli), "dev", "-H", "127.0.0.1", "-p", "3000"], FRONT),
@@ -56,6 +69,8 @@ def main():
     finally:
         for p in reversed(processes):
             stop(p)
+        if model_process:
+            stop(model_process)
 
 
 if __name__ == "__main__":

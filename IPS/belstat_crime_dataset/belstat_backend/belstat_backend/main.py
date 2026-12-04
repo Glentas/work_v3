@@ -7,14 +7,16 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from .assistant import router as assistant_router
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = ROOT / "resources/archive.sqlite"
 COUNT, RATE = "10108000001", "10108000002"
 BOOK = "https://web.archive.org/web/20261017214239id_/https://www.belstat.gov.by/upload/iblock/bbb/n8x0ogexl0yf511cgmew6om3bv0wgr6g.pdf"
 app = FastAPI(title="Атлас преступности Беларуси", version="3.0")
+app.include_router(assistant_router)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
-                   allow_methods=["GET"], allow_headers=["*"])
+                   allow_methods=["GET", "POST"], allow_headers=["*"])
 
 
 def database_path():
