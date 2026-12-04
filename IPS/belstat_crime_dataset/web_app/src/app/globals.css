@@ -21,6 +21,8 @@ select,input,.loading button,.cat-actions button{border:1px solid #bdcbc4;border
 .insight .signal { border-top: 1px solid #d2e0cd; margin-top: 10px; padding-top: 8px; }
 
 .tools { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.tablefilters select { min-width: 0; max-width: 100%; }
+.tablebox th:nth-child(n+2), .tablebox td:nth-child(n+2) { text-align: right; font-variant-numeric: tabular-nums; }
 .comparison-status { padding: 0 22px 10px; color: var(--muted); font-size: 13px; }
 .neighbor-outline { stroke: #353a44; stroke-width: 1.4; stroke-dasharray: 4 2; vector-effect: non-scaling-stroke; }
 .legend .neighbor-key { border: 1px dashed #353a44; }
@@ -63,7 +65,6 @@ html:has(.atlas-main) { scrollbar-gutter: stable; }
   .details-body.locked { overscroll-behavior-y: contain; }
 }
 
-.recommendations-link { display: inline-block; margin-top: 10px; font-size: 13px; }
 .recommendations { margin-top: 18px; padding: 20px; scroll-margin-top: 12px; }
 .recommendations .muted { margin: 5px 0 12px; }
 .recommendation-filters { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
@@ -72,8 +73,41 @@ html:has(.atlas-main) { scrollbar-gutter: stable; }
 .recommendation-list { padding-left: 22px; margin: 0 0 14px; }
 .recommendation-list > li { padding: 10px 0; border-top: 1px solid var(--line); }
 .recommendation-list > li > a { font-weight: 650; }
+.recommendation-list .muted { margin-inline-start: 10px; }
 .recommendation-score { display: inline-block; margin-left: 8px; padding: 2px 6px; border-radius: 4px; background: #e4f0e2; color: var(--green); font-size: 12px; }
 .recommendation-list ul { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 4px 0 0; list-style: none; color: var(--muted); font-size: 13px; }
 .recommendation-method { font-size: 13px; color: var(--muted); }
 .recommendation-method summary { cursor: pointer; color: var(--ink); }
 .recommendation-method p { margin: 7px 0; max-width: 82ch; }
+
+.atlas-links { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px; font-size: 13px; }
+.atlas-links a { color: var(--green); font-size: 13px; padding: 0; border: 0; text-decoration: underline; }
+.assistant { margin-bottom: 18px; padding: 18px 20px; scroll-margin-top: 12px; }
+.assistant-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.assistant-form { margin-top: 10px; }
+.assistant-form label { display: block; margin-bottom: 4px; font-size: 13px; color: var(--muted); }
+.assistant-form > div { display: flex; gap: 8px; }
+.assistant-form input { flex: 1; min-width: 0; }
+.assistant-form button { border: 0; border-radius: 6px; background: var(--green); color: white; padding: 7px 12px; }
+.assistant-form button:disabled { opacity: .6; cursor: default; }
+.assistant-examples { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.assistant-action { background: white; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; color: var(--green); font-size: 12px; text-align: left; }
+.assistant-action:hover { background: #edf4e9; }
+.assistant-reply { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.assistant-reply p { margin: 0 0 6px; }
+.assistant-question { font-weight: 650; }
+.assistant-results { padding-inline-start: 18px; margin: 8px 0; }
+.assistant-results li { margin-bottom: 6px; }
+.assistant-results span { display: block; font-size: 13px; }
+.assistant-method, .assistant-source { margin-top: 8px; font-size: 13px; }
+.assistant-source { display: inline-block; }
+.assistant-map-status { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 0 20px 10px; font-size: 13px; }
+.map-region { stroke: #fbfcf8; stroke-width: 1.3; cursor: pointer; vector-effect: non-scaling-stroke; }
+.map-region:focus { outline: none; }
+.assistant-map-outline { stroke: #294d73; stroke-width: 1.6; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.legend .assistant-map-key { background: transparent; border: 1.6px solid #294d73; }
+#district-map { scroll-margin-top: 12px; }
+
+@media (max-width: 690px) {
+  .atlas-main .work { grid-template-columns: minmax(0, 1fr); }
+}

@@ -1,6 +1,7 @@
 """Regression checks for the bundled source and partial official updates."""
 import json
 import sys
+from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
@@ -11,6 +12,26 @@ sys.path.insert(0, str(ROOT / "belstat_crime_dataset"))
 from belstat_dataset.storage import read_sqlite, write_sqlite
 sys.path.insert(0, str(ROOT / "belstat_backend"))
 from belstat_backend.main import ARCHIVE, app
+from belstat_backend import assistant
+
+
+def test_assistant_regional_ranking_preserves_level_order_and_limit(monkeypatch):
+    ranking = {"level": "regions", "order": "highest", "limit": 5}
+    previous = {"intent": "rank", "year": 2023, "metric": "rate", "scope": "all",
+                "direction": None, "ranking": ranking}
+
+    def complete(request, timeout):
+        body = json.loads(request.data)
+        assert json.dumps(previous, ensure_ascii=False) in body["messages"][-1]["content"]
+        plan = dict(previous, year=2024, evidence="в следующем году", clarification=None)
+        return BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(plan)}}]}).encode())
+
+    monkeypatch.setattr(assistant, "urlopen", complete)
+    response = TestClient(app).post("/api/assistant/interpret", json={
+        "text": "А в следующем году?", "year": 2025, "metric": "count", "previous": previous,
+    })
+    assert response.status_code == 200
+    assert response.json() == dict(previous, year=2024, clarification=None)
 
 
 def test_bundled_atlas_coverage_and_values(monkeypatch):

@@ -2,13 +2,27 @@
 import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Atlas, District, Metric, Observation, bounds, change, changeScale, changeShade, colors,
+  Atlas, District, Metric, Observation, bounds, capitalCode, change, changeScale, changeShade, colors,
   compareNeighbors, format, historicalDeviation, historicalSignal, median, percent, shade, signed, unit,
 } from './atlas';
 import { criteria, profiles, recommend, type Profile } from './recommendations';
+import AnalysisAssistant from './analysis-assistant';
+import type { AssistantQuery } from './assistant';
+import { regionShapes } from './region-map';
 
 const countryCode = '699961';
-const capitalCode = '919071';
+const regionCountBounds = [6000, 8000, 10000, 12000, 15000];
+type MapLevel = 'districts' | 'regions';
+type TerritoryType = 'all' | 'districts' | 'regions' | 'cities';
+const territoryOrders = {
+  name: 'По алфавиту',
+  'value-desc': 'По показателю ↓',
+  'value-asc': 'По показателю ↑',
+  'change-desc': 'По изменению за год ↓',
+  'change-asc': 'По изменению за год ↑',
+};
+type TerritoryOrder = keyof typeof territoryOrders;
+type ChangeFilter = 'all' | 'rise' | 'fall' | 'flat' | 'missing';
 
 function Trend({ rows, metric, year }: { rows: Observation[]; metric: Metric; year: number }) {
   const values = rows.filter(r => r.year <= year && r[metric] != null).slice(-11);
@@ -25,18 +39,33 @@ function Dashboard({ atlas, shapes }: { atlas: Atlas; shapes: District[] }) {
   const [year, setYear] = useState(years[0] ?? 0);
   const publication = atlas.source.publications?.find(source => source.years.includes(year));
   const [metric, setMetric] = useState<Metric>(atlas.observations.some(r => r.year === year && r.rate != null) ? 'rate' : 'count');
+  const defaultDistrict = shapes.find(s => s.name === 'Минский район') ?? shapes[0]!;
   const [selection, setSelection] = useState(() => ({
-    code: shapes.find(s => s.name === 'Минский район')?.code ?? shapes[0]!.code,
+    code: defaultDistrict.code,
     locked: false,
   }));
   const detailsBody = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [region, setRegion] = useState('');
+  const [territoryType, setTerritoryType] = useState<TerritoryType>('all');
+  const [tableOrder, setTableOrder] = useState<TerritoryOrder>('name');
+  const [changeFilter, setChangeFilter] = useState<ChangeFilter>('all');
   const [tab, setTab] = useState<'map'|'table'>('map');
+  const tableBody = useRef<HTMLDivElement>(null);
   const [layer, setLayer] = useState<'level'|'change'>('level');
+  const [mapLevel, setMapLevel] = useState<MapLevel>('districts');
+  const [mapAnswer, setMapAnswer] = useState<{ year: number; metric: Metric; codes: Set<string>; level: MapLevel } | null>(null);
+  const highlighted = mapAnswer?.year === year && mapAnswer.metric === metric && mapAnswer.level === mapLevel ? mapAnswer : null;
+  const regionalMap = mapLevel === 'regions';
+  const regionsOnMap = useMemo(() => regionShapes(shapes, atlas.territories), [shapes, atlas.territories]);
+  const mapShapes = regionalMap ? regionsOnMap : shapes;
+  const mapBounds = regionalMap && metric === 'count' ? regionCountBounds : bounds[metric];
   const [profile, setProfile] = useState<Profile>('overview');
   const [recommendationRegion, setRecommendationRegion] = useState('');
+  const [analysisOrder, setAnalysisOrder] = useState<'priority' | TerritoryOrder>('priority');
+  const shapeByCode = useMemo(() => new Map(shapes.map(shape => [shape.code, shape])), [shapes]);
+  const territoryByCode = useMemo(() => new Map(atlas.territories.map(territory => [territory.code, territory])), [atlas.territories]);
   const byCode = useMemo(() => {
     const data = new Map<string, Observation[]>();
     for (const row of atlas.observations) {
@@ -72,15 +101,37 @@ function Dashboard({ atlas, shapes }: { atlas: Atlas; shapes: District[] }) {
       neighbors: comparisons.get(district.code)?.difference ?? null,
       history: historicalDeviation(byCode.get(district.code) ?? [], metric, year)?.score ?? null,
     })), profile), [annualChanges, byCode, comparisons, metric, profile, shapes, year]);
-  const visibleRecommendations = recommendations
-    .filter(({district}) => !recommendationRegion || district.region === recommendationRegion)
-    .slice(0, 3);
+  const valueFor = (code: string) => thisYear.get(code)?.[metric];
+  const growthFor = (code: string) => annualChanges.get(code);
+  const growthLabel = (code: string) => {
+    const growth = growthFor(code);
+    return growth == null ? '—' : percent(growth);
+  };
+  function compareTerritories(a: { code: string; name: string }, b: { code: string; name: string }, order: TerritoryOrder) {
+    const alphabetical = () => a.name.localeCompare(b.name, 'ru');
+    if (order === 'name') return alphabetical();
+    const read = order.startsWith('value-') ? valueFor : growthFor;
+    const left = read(a.code);
+    const right = read(b.code);
+    if (left == null) return right == null ? alphabetical() : 1;
+    if (right == null) return -1;
+    const difference = order.endsWith('-asc') ? left - right : right - left;
+    return difference || alphabetical();
+  }
+  const matchingRecommendations = recommendations
+    .filter(({district}) => !recommendationRegion || district.region === recommendationRegion);
+  const visibleRecommendations = (analysisOrder === 'priority' ? matchingRecommendations
+    : matchingRecommendations.sort((a, b) => compareTerritories(a.district, b.district, analysisOrder))).slice(0, 3);
   const selected = selection.locked ? selection.code : hover ?? selection.code;
+  const mapSelection = mapShapes.find(item => item.code === selected);
   useEffect(() => {
     if (detailsBody.current) detailsBody.current.scrollTop = 0;
   }, [selected]);
-  const shape = shapes.find(s => s.code === selected);
-  const territory = atlas.territories.find(t => t.code === selected);
+  useEffect(() => {
+    if (tableBody.current) tableBody.current.scrollTop = 0;
+  }, [query, region, territoryType, changeFilter, tableOrder, year, metric]);
+  const shape = shapeByCode.get(selected);
+  const territory = territoryByCode.get(selected);
   const history = byCode.get(selected) ?? [];
   const now = thisYear.get(selected);
   const previous = history.find(r => r.year === year - 1);
@@ -94,8 +145,9 @@ function Dashboard({ atlas, shapes }: { atlas: Atlas; shapes: District[] }) {
   const nationalBefore = byCode.get(countryCode)?.find(r => r.year === year - 1);
   const nationalChange = change(national?.count, nationalBefore?.count);
   const districts = shapes.filter(s => s.code !== capitalCode);
-  const covered = districts.filter(s => thisYear.get(s.code)?.[metric] != null).length;
-  const changesCovered = districts.filter(district => annualChanges.has(district.code)).length;
+  const mapTerritories = regionalMap ? regionsOnMap : districts;
+  const covered = mapTerritories.filter(s => valueFor(s.code) != null).length;
+  const changesCovered = mapTerritories.filter(s => annualChanges.has(s.code)).length;
   const largestGaps = districts.flatMap(district => {
     const difference = comparisons.get(district.code)?.difference;
     return difference == null ? [] : [{district, difference}];
@@ -108,12 +160,21 @@ function Dashboard({ atlas, shapes }: { atlas: Atlas; shapes: District[] }) {
   const gap = change(now?.rate, reference);
   const regions = atlas.territories.filter(t => t.level === 1).sort((a,b) => a.name.localeCompare(b.name, 'ru'));
   const detailTitle = shape?.name ?? territory?.name ?? 'Территория';
-  const displayName = (code: string, fallback: string) => shapes.find(s => s.code === code)?.name ?? fallback;
   const filterText = (s: string) => s.toLowerCase().replace(/ё/g, 'е');
-  const list = atlas.territories.filter(t =>
-    (!region || t.code === region || t.region === region) &&
-    filterText(displayName(t.code, t.name)).includes(filterText(query.trim()))
-  ).sort((a,b) => displayName(a.code,a.name).localeCompare(displayName(b.code,b.name), 'ru'));
+  const search = filterText(query.trim());
+  const list = tab === 'table' ? atlas.territories.flatMap(t => {
+    const isDistrict = t.level === 2 && shapeByCode.has(t.code);
+    const typeMatches = territoryType === 'all'
+      || (territoryType === 'districts' && isDistrict)
+      || (territoryType === 'regions' && t.level === 1)
+      || (territoryType === 'cities' && (t.code === capitalCode || (t.level === 2 && !isDistrict)));
+    if (!typeMatches || (region && t.code !== region && t.region !== region)) return [];
+    const name = shapeByCode.get(t.code)?.name ?? t.name;
+    if (!filterText(name).includes(search)) return [];
+    const growth = growthFor(t.code);
+    const direction = growth == null ? 'missing' : growth > 0 ? 'rise' : growth < 0 ? 'fall' : 'flat';
+    return changeFilter === 'all' || changeFilter === direction ? [{ ...t, name }] : [];
+  }).sort((a, b) => compareTerritories(a, b, tableOrder)) : [];
   const pick = (code: string) => {
     setSelection({code, locked: true});
     setHover(null);
@@ -122,16 +183,46 @@ function Dashboard({ atlas, shapes }: { atlas: Atlas; shapes: District[] }) {
     setSelection({code: selection.code, locked: false});
     detailsBody.current?.focus({preventScroll: true});
   };
+  const changeMapLevel = (level: MapLevel) => {
+    setMapLevel(level);
+    setHover(null);
+    setSelection(current => {
+      if (level === 'regions') {
+        const code = territoryByCode.get(current.code)?.region;
+        const next = regionsOnMap.find(item => item.code === code) ?? regionsOnMap[0];
+        return next ? { code: next.code, locked: current.locked } : current;
+      }
+      if (shapeByCode.has(current.code)) return current;
+      const district = districts.find(item => territoryByCode.get(item.code)?.region === current.code) ?? defaultDistrict;
+      return { code: district.code, locked: false };
+    });
+  };
+  const showTerritories = (answer: AssistantQuery, codes: string[], selected?: string) => {
+    setYear(answer.year);
+    setMetric(answer.metric);
+    setLayer(answer.intent === 'district' || answer.intent === 'history' || answer.intent === 'rank' ? 'level' : 'change');
+    setTab('map');
+    setHover(null);
+    const regional = answer.ranking?.level === 'regions' || answer.ranking?.level === 'oblasts';
+    const level = regional ? 'regions' : 'districts';
+    setMapLevel(level);
+    setMapAnswer({year: answer.year, metric: answer.metric, codes: new Set(codes), level});
+    const selectedCode = selected ?? (regional || regionalMap ? codes[0] : undefined);
+    if (selectedCode) pick(selectedCode);
+    else setSelection(current => ({ ...current, locked: false }));
+  };
   const mapValue = (code: string) => {
-    const growth = annualChanges.get(code);
+    const growth = growthFor(code);
     if (changing) return growth == null ? 'Нет сравнения' : percent(growth);
-    const value = thisYear.get(code)?.[metric];
+    const value = valueFor(code);
     return value == null ? 'Нет данных' : format(value) + ' ' + unit[metric];
   };
+  const orderOptions = Object.entries(territoryOrders).map(([order, label]) => <option key={order} value={order}>{label}</option>);
+  const direction = (ascending: boolean) => ascending ? 'ascending' : 'descending';
   return <>
     <div className="intro"><div><p className="kicker"><i/> РЕСПУБЛИКА БЕЛАРУСЬ</p><h1>Атлас преступности</h1>
       <p className="subtitle">Зарегистрированные преступления по районам, городам и областям.</p>
-      <a className="recommendations-link" href="#recommendations">Анализ районов ↓</a></div>
+      <nav className="atlas-links" aria-label="Разделы атласа"><a href="#assistant">Помощник</a><a href="#recommendations">Анализ районов</a></nav></div>
       <label className="year">Отчётный год<select value={year} onChange={e => setYear(Number(e.target.value))}>
         {years.map(y => <option key={y}>{y}</option>)}</select></label></div>
     {!years.length && <p role="status">В выбранной базе нет годовых итогов для карты.</p>}
@@ -139,44 +230,80 @@ function Dashboard({ atlas, shapes }: { atlas: Atlas; shapes: District[] }) {
       <article><span>Зарегистрировано в стране</span><strong>{format(national?.count)}</strong>
         <small>{nationalChange != null ? <><b className="chip">{percent(nationalChange)}</b> к {year-1} году</> : 'Годовой итог по Беларуси'}</small></article>
       <article><span>На 100 тыс. жителей</span><strong>{format(national?.rate)}</strong><small>Уровень преступности по стране</small></article>
-      <article><span>Районы с данными</span><strong>{covered}<em> / {districts.length}</em></strong><small>По выбранному показателю за {year || '—'} год</small></article>
+      <article><span>{regionalMap ? 'Регионы с данными' : 'Районы с данными'}</span><strong>{covered}<em> / {mapTerritories.length}</em></strong><small>По выбранному показателю за {year || '—'} год</small></article>
     </section>
-    <div className="work">
+    <AnalysisAssistant shapes={shapes} territories={atlas.territories} observations={byCode} years={years} year={year}
+      metric={metric} source={atlas.source} showTerritories={showTerritories} />
+    <div id="district-map" className="work">
       <section className="panel map-panel">
-        <div className="panelhead"><div><span className="kicker plain">ТЕРРИТОРИИ</span><h2>{tab === 'map' ? 'Карта районов' : 'Таблица территорий'}</h2></div>
+        <div className="panelhead"><div><span className="kicker plain">ТЕРРИТОРИИ</span><h2>{tab === 'table' ? 'Таблица территорий' : regionalMap ? 'Карта областей и Минска' : 'Карта районов'}</h2></div>
           <div className="switch"><button aria-pressed={tab === 'map'} onClick={() => setTab('map')}>Карта</button><button aria-pressed={tab === 'table'} onClick={() => {setTab('table'); setHover(null);}}>Таблица</button></div></div>
-        <div className="tools"><label>Показатель <select value={metric} onChange={e => setMetric(e.target.value as Metric)}><option value="rate">На 100 тыс. жителей</option><option value="count">Число преступлений</option></select></label>
-          <label>Слой <select value={layer} onChange={e => setLayer(e.target.value as typeof layer)}><option value="level">Значение за год</option><option value="change">Изменение за год</option></select></label></div>
-        {changing && <p className="comparison-status" role="status">{changesCovered
-          ? `Сравнение с ${year - 1} годом доступно для ${changesCovered} из ${districts.length} районов.`
-          : 'За предыдущий календарный год нет сопоставимых районных данных.'}</p>}
-        {tab === 'map' ? <><div className="mapbox"><svg className="map" viewBox="-12 -10 655 555" aria-label="Карта Беларуси. Выберите район мышью или клавиатурой." onPointerLeave={() => setHover(null)}>
+        <div className="tools">
+          {tab === 'map' && <label>Территории <select value={mapLevel} onChange={e => changeMapLevel(e.target.value as MapLevel)}>
+            <option value="districts">Районы</option><option value="regions" disabled={!regionsOnMap.length}>Области и Минск</option>
+          </select></label>}
+          <label>Показатель <select value={metric} onChange={e => setMetric(e.target.value as Metric)}><option value="rate">На 100 тыс. жителей</option><option value="count">Число преступлений</option></select></label>
+          {tab === 'map' && <label>Слой <select value={layer} onChange={e => setLayer(e.target.value as typeof layer)}><option value="level">Значение за год</option><option value="change">Изменение за год</option></select></label>}
+        </div>
+        {tab === 'map' && changing && <p className="comparison-status" role="status">{changesCovered
+          ? `Сравнение с ${year - 1} годом доступно для ${changesCovered} из ${mapTerritories.length} ${regionalMap ? 'регионов' : 'районов'}.`
+          : 'За предыдущий календарный год нет сопоставимых данных.'}</p>}
+        {tab === 'map' && highlighted && <div className="assistant-map-status">
+          <span>Территорий в ответе: {highlighted.codes.size}</span>
+          <button type="button" className="assistant-action" onClick={() => setMapAnswer(null)}>Убрать подсветку</button>
+        </div>}
+        {tab === 'map' ? <><div className="mapbox"><svg className="map" viewBox="-12 -10 655 555" aria-label={regionalMap ? 'Карта областей и Минска. Выберите территорию мышью или клавиатурой.' : 'Карта Беларуси. Выберите район мышью или клавиатурой.'} onPointerLeave={() => setHover(null)}>
           <defs><pattern id="missing" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#e7ece9"/><path d="M0 6L6 0" stroke="#b3c1b9"/></pattern></defs>
-          {shapes.map(s => <path key={s.code} d={s.path} fill={changing ? changeShade(annualChanges.get(s.code) ?? null) : shade(thisYear.get(s.code)?.[metric], metric)} fillRule="evenodd" className="district"
+          {mapShapes.map(s => <path key={s.code} d={s.path} fill={changing ? changeShade(annualChanges.get(s.code) ?? null) : shade(thisYear.get(s.code)?.[metric], metric, mapBounds)} fillRule="evenodd" className={regionalMap ? 'map-region' : 'district'}
             tabIndex={0} role="button" aria-label={s.name + ', ' + mapValue(s.code)}
             aria-pressed={selection.locked && selection.code === s.code}
             onPointerEnter={e => { if (!selection.locked && e.pointerType === 'mouse') setHover(s.code); }}
             onFocus={e => { if (!selection.locked && e.currentTarget.matches(':focus-visible')) setHover(s.code); }}
             onBlur={() => setHover(null)}
             onClick={() => pick(s.code)} onKeyDown={e => { if (['Enter',' '].includes(e.key)) { e.preventDefault(); pick(s.code); } }}/>)}
-          {changing && shapes.filter(s => shape?.neighbors.includes(s.code)).map(s =>
+          {changing && !regionalMap && shapes.filter(s => shape?.neighbors.includes(s.code)).map(s =>
             <path key={s.code} d={s.path} className="neighbor-outline" fill="none" pointerEvents="none"/>)}
-          {shape && <path d={shape.path} className="outline" fill="none" pointerEvents="none"/>}
+          {highlighted && mapShapes.filter(s => highlighted.codes.has(s.code)).map(s =>
+            <path key={s.code} d={s.path} className="assistant-map-outline" fill="none" pointerEvents="none"/>)}
+          {mapSelection && <path d={mapSelection.path} className="outline" fill="none" pointerEvents="none"/>}
         </svg><div className="north" aria-hidden="true">С<br/>↑</div></div>
         <div className="legend" aria-label="Шкала окраски">{changing
           ? changeScale.map(group => <span key={group.color}><i style={{background:group.color}}/>{group.label}</span>)
-          : colors.map((c,i) => <span key={c}><i style={{background:c}}/>{i === 0 ? '< '+bounds[metric][0] : i === 5 ? '≥ '+bounds[metric][4] : bounds[metric][i-1]+'–<'+bounds[metric][i]}</span>)}
+          : colors.map((c,i) => <span key={c}><i style={{background:c}}/>{i === 0 ? '< '+format(mapBounds[0]) : i === colors.length - 1 ? '≥ '+format(mapBounds[i-1]) : format(mapBounds[i-1])+'–<'+format(mapBounds[i])}</span>)}
           <span><i className="hatch"/>{changing ? 'Нет сравнения' : 'Нет данных'}</span>
-          {changing && <span><i className="neighbor-key"/>Соседние районы</span>}</div>
+          {changing && !regionalMap && <span><i className="neighbor-key"/>Соседние районы</span>}
+          {highlighted && <span><i className="assistant-map-key"/>Территории из ответа</span>}</div>
         <p className="maphint">{selection.locked
-          ? 'Карточка закреплена. Нажмите на другой район, чтобы сменить выбор.'
-          : 'Наведите на район для просмотра. Нажмите, чтобы закрепить карточку.'}</p></> :
-        <div className="tablebox"><div className="tablefilters"><input aria-label="Поиск территории" placeholder="Найти район или город" value={query} onChange={e=>setQuery(e.target.value)}/>
-          <select aria-label="Область" value={region} onChange={e=>setRegion(e.target.value)}><option value="">Все регионы</option>{regions.map(r => <option key={r.code} value={r.code}>{r.name}</option>)}</select></div>
-          <div className="scrolltable"><table><thead><tr><th>Территория</th><th>{changing ? 'Изменение за год' : metric === 'rate' ? 'На 100 тыс.' : 'Случаев'}</th></tr></thead><tbody>
-            {list.map(t=><tr key={t.code} className={t.code===selection.code?'active':''}><td><button onClick={()=>pick(t.code)}>{displayName(t.code,t.name)}</button></td><td>{changing ? mapValue(t.code) : format(thisYear.get(t.code)?.[metric])}</td></tr>)}</tbody></table>
+          ? 'Карточка закреплена. Нажмите на другую территорию, чтобы сменить выбор.'
+          : 'Наведите на территорию для просмотра. Нажмите, чтобы закрепить карточку.'}</p></> :
+        <div className="tablebox">
+          <div className="tablefilters">
+            <input aria-label="Поиск территории" placeholder="Найти территорию" value={query} onChange={e => setQuery(e.target.value)}/>
+            <select aria-label="Тип территории" value={territoryType} onChange={e => setTerritoryType(e.target.value as TerritoryType)}>
+              <option value="all">Все типы</option><option value="districts">Районы</option>
+              <option value="regions">Области и Минск</option><option value="cities">Города</option>
+            </select>
+            <select aria-label="Регион" value={region} onChange={e => setRegion(e.target.value)}>
+              <option value="">Все регионы</option>{regions.map(r => <option key={r.code} value={r.code}>{r.name}</option>)}
+            </select>
+            <select aria-label="Динамика за год" value={changeFilter} onChange={e => setChangeFilter(e.target.value as ChangeFilter)}>
+              <option value="all">Вся динамика</option><option value="rise">Только рост</option><option value="fall">Только снижение</option>
+              <option value="flat">Без изменений</option><option value="missing">Нет сравнения</option>
+            </select>
+            <select aria-label="Порядок в таблице" value={tableOrder} onChange={e => setTableOrder(e.target.value as TerritoryOrder)}>{orderOptions}</select>
+          </div>
+          <div ref={tableBody} className="scrolltable"><table><thead><tr>
+            <th aria-sort={tableOrder === 'name' ? 'ascending' : undefined}>Территория</th>
+            <th aria-sort={tableOrder.startsWith('value-') ? direction(tableOrder === 'value-asc') : undefined}>{metric === 'rate' ? 'На 100 тыс.' : 'Случаев'}</th>
+            <th aria-sort={tableOrder.startsWith('change-') ? direction(tableOrder === 'change-asc') : undefined}>Изменение за год</th>
+          </tr></thead><tbody>
+            {list.map(t => <tr key={t.code} className={t.code === selection.code ? 'active' : ''}>
+                <td><button onClick={() => pick(t.code)}>{t.name}</button></td>
+                <td>{format(valueFor(t.code))}</td><td>{growthLabel(t.code)}</td>
+              </tr>)}
+          </tbody></table>
             {!list.length && <p>По вашему запросу ничего не найдено.</p>}</div></div>}
-        {changing && largestGaps.length > 0 && <section className="largest-gaps">
+        {tab === 'map' && changing && !regionalMap && largestGaps.length > 0 && <section className="largest-gaps">
           <h3>Где изменение сильнее всего отличается от соседей</h3>
           <ul>{largestGaps.map(({district, difference}) => <li key={district.code}>
             <button onClick={() => pick(district.code)}>{district.name}</button>
@@ -224,11 +351,17 @@ function Dashboard({ atlas, shapes }: { atlas: Atlas; shapes: District[] }) {
           <option value="">Все области</option>
           {recommendationRegions.map(name => <option key={name}>{name}</option>)}
         </select></label>
+        <label>Порядок<select value={analysisOrder} onChange={event => setAnalysisOrder(event.target.value as typeof analysisOrder)}>
+          <option value="priority">По баллу приоритета</option>{orderOptions}
+        </select></label>
       </div>
       {visibleRecommendations.length ? <ol className="recommendation-list">
         {visibleRecommendations.map(({ district, score, factors }) => <li key={district.code}>
           <a href="#territory-title" onClick={() => pick(district.code)}>{district.name}</a>
           <span className="recommendation-score" title="Балл приоритета анализа">{format(score)} / 100</span>
+          {analysisOrder.startsWith('value-') && <span className="muted">{format(valueFor(district.code))} {unit[metric]}</span>}
+          {analysisOrder.startsWith('change-') && !factors.some(factor => factor.criterion === 'growth') &&
+            <span className="muted">Изменение за год {growthLabel(district.code)}</span>}
           <ul>{factors.map(({ criterion, value, points }) => <li key={criterion}>
             {criteria[criterion].label} <strong>{criteria[criterion].show(value)}</strong>
             <span> · {format(points)} балла</span>

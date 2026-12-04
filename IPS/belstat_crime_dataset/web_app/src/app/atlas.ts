@@ -1,4 +1,5 @@
 export type Metric = 'rate' | 'count';
+export const capitalCode = '919071';
 export type Observation = { code: string; year: number; count: number | null; rate: number | null };
 export type Territory = { code: string; name: string; level: number; region: string | null };
 export type District = { code: string; name: string; region: string; path: string; neighbors: string[] };
@@ -18,9 +19,9 @@ export const format = (n: number | null | undefined) =>
 export const unit = { rate: 'на 100 тыс. жителей', count: 'случаев' };
 export const colors = ['#d4e9e1', '#a8d1c2', '#75b39d', '#469078', '#266c58', '#12483c'];
 export const bounds = { rate: [600, 750, 900, 1050, 1200], count: [150, 250, 400, 650, 1000] };
-export function shade(value: number | null | undefined, metric: Metric) {
+export function shade(value: number | null | undefined, metric: Metric, thresholds = bounds[metric]) {
   if (value == null) return 'url(#missing)';
-  return colors[bounds[metric].filter(threshold => value >= threshold).length];
+  return colors[thresholds.filter(threshold => value >= threshold).length];
 }
 export function change(now?: number | null, before?: number | null) {
   if (now == null || before == null || before === 0) return null;
